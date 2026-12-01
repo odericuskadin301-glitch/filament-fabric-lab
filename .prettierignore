@@ -1,0 +1,6 @@
+# 浏览器侧源码保持了原有的紧凑风格，避免整文件重排
+src/
+# 构建产物
+dist/
+index.html
+node_modules/
