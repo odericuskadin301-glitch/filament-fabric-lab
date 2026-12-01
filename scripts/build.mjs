@@ -82,6 +82,9 @@ html = html.replace(/[ \t]*<script src="([^"]+)"><\/script>\s*/g, (match, href) 
 
 html = inlineAssets(html, assets);
 
+// 统一行尾，避免内联 vendor 文件的 CRLF 让产物在 git 中反复出现差异
+html = html.replace(/\r\n/g, '\n');
+
 if (/<script src=|<link rel="stylesheet"/.test(html)) {
   throw new Error('构建结果仍包含外部资源引用');
 }

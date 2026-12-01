@@ -12,6 +12,7 @@
     "build": "node scripts/build.mjs",
     "preview": "node scripts/dev.mjs --dist",
     "verify": "node scripts/verify.mjs",
+    "bake:skin-normal": "node scripts/bake-skin-normal.mjs",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write \"scripts/**/*.mjs\" \"*.{json,md}\"",

@@ -1780,7 +1780,7 @@ function animate(ms){
  poseHand(dt);
  showTension(tension);
  silkLightPhase.value=reduced?0:(ms*.00068)%TAU;
- yarnShadows();renderer.render(scene,camera);
+ yarnShadows();skinScattering();renderer.render(scene,camera);
 }
 requestAnimationFrame(animate);
 

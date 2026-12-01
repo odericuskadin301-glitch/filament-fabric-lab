@@ -31,13 +31,22 @@ src/
     audio.js                交互音效与背景音乐
   assets/
     favicon.ico, apple-touch-icon.png
-    textures/               皮肤、颗粒、真皮与脚部照片贴图
+    textures/               真皮、颗粒、烘焙法线与脚部照片贴图
     music.mp3               背景音乐
 scripts/
   build.mjs                 零依赖构建：把 src 打成单文件 HTML
   dev.mjs                   本地开发服务器 + 变更推送刷新
   verify.mjs                产物校验（自包含、关键结构、产物一致性）
+  bake-skin-normal.mjs      烘焙皮肤法线贴图（需要 Playwright）
 ```
+
+## 皮肤渲染
+
+皮肤走三层处理，都集中在 `src/scripts/scene.js` 的 `skinAtUV` / `illuminateSkin`：
+
+- **法线贴图**：`skin-normal.webp`（768²）由毛孔高度与颗粒场烘焙而来，RG 是合并后的斜率、B 是毛囊遮罩、A 是毛孔高度。运行时只采样一次，不再用 `textureOffset` 求导。重新烘焙：`npm i -D playwright && npx playwright install chromium`，然后 `npm run bake:skin-normal`。
+- **部位遮罩**：`shadeLegSkin` 把膝、胫前、踝骨与大腿内侧的权重叠加进 `dryness`，驱动皮脂高光与角质粗糙度，凹处更油、凸处更干。
+- **屏幕空间 SSS**：`skinScattering()` 每帧用半分辨率渲染皮肤背面深度，模糊后作为 `ssThickness` 供 `illuminateSkin` 计算透射量，薄处（脚踝）比厚处（大腿）更容易透红。
 
 ## 架构约定
 

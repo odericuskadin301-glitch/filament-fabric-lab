@@ -250,12 +250,19 @@ grain.wrapS=grain.wrapT=THREE.RepeatWrapping;grain.anisotropy=Math.min(4,rendere
 const dermis=new THREE.TextureLoader().load('./assets/textures/skin-dermis.jpg');
 dermis.wrapS=dermis.wrapT=THREE.RepeatWrapping;
 dermis.anisotropy=Math.min(8,renderer.capabilities.getMaxAnisotropy());
+// Baked from the pore height and grain fields: RG slope, B follicle mask, A height.
+const skinNormalMap=new THREE.TextureLoader().load('./assets/textures/skin-normal.webp');
+skinNormalMap.wrapS=skinNormalMap.wrapT=THREE.RepeatWrapping;
+skinNormalMap.anisotropy=Math.min(8,renderer.capabilities.getMaxAnisotropy());
 const skinLayers=touchDeclarations+`
 uniform sampler2D dermis;
 uniform sampler2D grain;
+uniform sampler2D skinNormal;
+uniform sampler2D ssThickness;
+uniform vec2 ssTexel,ssClip;
 uniform float skinTiles;
 uniform vec2 skinOffset;
-struct SkinLayer {vec3 color;vec3 normal;float roughness;};
+struct SkinLayer {vec3 color;vec3 normal;float roughness;float oil;};
 SkinLayer skinAtUV(vec3 outward,float warmth,float golden,float dryness,float u,float tiles,vec2 offset){
  float az=u*tau;
  vec2 coord=vec2(u*tiles,vLocal.y*1.55)+offset;
@@ -271,9 +278,10 @@ SkinLayer skinAtUV(vec3 outward,float warmth,float golden,float dryness,float u,
  albedo+=golden*vec3(.021,.011,-.044)-follicle*vec3(.19,.23,.20);
  vec2 grainUv=coord*3.+.032*field.rg;
  vec3 grainSample=texture2D(grain,grainUv).rgb;
- vec2 ridge=vec2(textureOffset(dermis,coord,ivec2(1,0)).b-field.b,
-                  textureOffset(dermis,coord,ivec2(0,1)).b-field.b);
- vec2 slope=(grainSample.rg-.502)*.49-ridge*.83;
+ // The baked map already contains the pore gradient and its per-follicle amplification,
+ // so no derivative taps or textureOffset lookups are needed at runtime.
+ vec3 baked=texture2D(skinNormal,coord).rgb;
+ vec2 slope=(baked.xy-.5)*(1./3.);
  vec3 tangent=normalize(cross(abs(outward.y)<.94?vec3(0.,1.,0.):vec3(1.,0.,0.),outward));
  vec3 bitangent=normalize(cross(outward,tangent));
  SkinLayer skin;
@@ -291,7 +299,10 @@ SkinLayer skinAtUV(vec3 outward,float warmth,float golden,float dryness,float u,
    skin.color=mix(skin.color,skin.color*vec3(.979,1.048,1.051)+vec3(.023,.014,.005),.82*pale);
    skin.color+=(rim*pressLevels.z*.24+reflow*.59)*vec3(.035,-.054,-.045);
   }
- skin.roughness=clamp(.48+dryness+(field.b-.52)*.23+(broad.g-.5)*.14,.37,.64);
+ // Sebum pools on the high points; keratinised patches read drier and scatter more.
+ float sebum=clamp(smoothstep(.46,.84,broad.r)*(.40+.60*micro)+.22*smoothstep(.60,.88,field.g)-2.1*dryness,0.,1.);
+ skin.oil=sebum;
+ skin.roughness=clamp(.495+dryness+(field.b-.52)*.20+(broad.g-.5)*.11-.075*sebum,.34,.68);
  return skin;
 }
 SkinLayer sampleSkin(vec3 N,float warmth,float golden,float dryness){
@@ -315,14 +326,35 @@ float skinReflection(vec3 N,vec3 V,vec3 L,float roughness){
 }
 vec3 illuminateSkin(SkinLayer skin,float contact,float cavity){
  vec3 N=skin.normal,V=sightLine(),L=normalize(vec3(-.73,.52,.87)),H=normalize(L+V);
- float nl=dot(N,L),direct=clamp((nl+.18)/1.18,0.,1.),facing=max(0.,dot(N,V));
+ float nl=dot(N,L),nv=max(dot(N,V),.022);
+ float direct=clamp((nl+.18)/1.18,0.,1.),facing=max(0.,dot(N,V));
  float wrapR=clamp((nl+.48)/1.48,0.,1.),wrapG=clamp((nl+.22)/1.22,0.,1.);
- vec3 scatter=skin.color*vec3(.17*(wrapR-direct),.085*(wrapG-direct),0.)+vec3(.027,.012,.008)*(1.-direct);
- scatter+=vec3(.026,.009,.004)*pow(1.-facing,2.6)*smoothstep(.18,.95,-nl);
- vec3 color=skin.color*(.54+.40*direct*(1.-contact)+.06*facing)+scatter;
+ // Schlick Fresnel for a 1.4 IOR dielectric; it also removes diffuse energy on grazing angles.
+ float fresnel=.028+.972*pow(1.-nv,5.);
+ vec3 scatter=skin.color*vec3(.18*(wrapR-direct),.090*(wrapG-direct),0.)+vec3(.028,.012,.008)*(1.-direct);
+ scatter+=vec3(.028,.010,.005)*pow(1.-facing,2.6)*smoothstep(.18,.95,-nl);
+ // Shadowed skin stays warm instead of turning grey: the same light that leaves
+ // the surface is reddened by the tissue it travelled through.
+ float shade=clamp(1.-direct,0.,1.);
+ scatter+=skin.color*vec3(.095,.024,.013)*shade*shade;
+ scatter+=skin.color*vec3(.070,.018,.009)*(1.-clamp(cavity,0.,1.));
+ // Screen-space transmission: the thickness buffer reports how much tissue this view
+ // ray crosses, so a backlit ankle reddens far more than a thigh.
+ float sssZ=gl_FragCoord.z*2.-1.;
+ float sssFront=(2.*ssClip.x*ssClip.y)/(ssClip.y+ssClip.x-sssZ*(ssClip.y-ssClip.x));
+ float sssBack=texture2D(ssThickness,gl_FragCoord.xy*ssTexel).r;
+ float sssThickness=sssBack>sssFront+.0008?min(sssBack-sssFront,.26):.062;
+ float sssTransmit=exp(-sssThickness*13.);
+ // Grazing silhouettes look through the least tissue, so the glow gathers there.
+ float sssRim=pow(1.-clamp(dot(N,V),0.,1.),1.5);
+ scatter+=skin.color*vec3(1.30,.42,.30)*pow(clamp(dot(V,-L),0.,1.),2.6)*sssTransmit*(.06+.36*sssRim);
+ vec3 color=skin.color*(.555+.395*direct*(1.-contact)+.055*facing)*(1.-.20*fresnel)+scatter;
+ // Two specular lobes: a tight sebum glint above a broader dermal sheen.
  float nh=max(dot(N,H),0.);
- float spec=.031*pow(nh,7.)+1.66*skinReflection(N,V,L,skin.roughness)+.50*skinReflection(N,V,L,clamp(skin.roughness*.68,.27,.49));
- color+=vec3(1.,.954,.905)*spec*(1.-contact);
+ float sharp=mix(skin.roughness*.72,skin.roughness*.58,skin.oil);
+ float spec=1.86*skinReflection(N,V,L,sharp)+.42*skinReflection(N,V,L,clamp(skin.roughness*1.26,.30,.80));
+ spec+=.030*pow(nh,220.)*skin.oil;
+ color+=vec3(1.,.958,.912)*spec*(1.-contact);
  color+=vec3(.79,.86,.95)*.80*skinReflection(N,V,normalize(vec3(.76,.25,.79)),skin.roughness+.055)*(1.-contact);
  color+=vec3(.045,.048,.052)*pow(max(dot(N,edgeLight()),0.),3.)*(.55+.45*pow(1.-facing,2.));
  float fill=max(dot(N,normalize(vec3(.59,.62,-.70))),0.);
@@ -337,7 +369,7 @@ vec3 illuminateSkin(SkinLayer skin,float contact,float cavity){
 }
 `;
 function skinUniforms(tiles,x,y){
- return {dermis:{value:dermis},grain:{value:grain},skinTiles:{value:tiles},skinOffset:{value:new THREE.Vector2(x,y)}};
+ return {dermis:{value:dermis},grain:{value:grain},skinNormal:{value:skinNormalMap},skinTiles:{value:tiles},skinOffset:{value:new THREE.Vector2(x,y)}};
 }
 const clothVertex=vertexShader
  .replace('varying vec2 vUv;', 'attribute float stretch; attribute vec3 restWale, riseWeave; varying vec3 yarnAxis, riseChart; varying float elongation; varying vec2 vUv;')
@@ -387,7 +419,13 @@ vec3 shadeLegSkin(vec3 baseN,float u,float landmarkY){
  float backKnee=bell(dy,0.,.22)*smoothstep(.05,.88,-cos(angle));
  float warmth=.87*blush+.20*innerThigh+.15*backKnee-.13*bell(landmarkY,1.02,.39)*front;
  float golden=.36+.28*cos(angle-.85)*bell(landmarkY,2.22,1.13);
- SkinLayer skin=skinAtUV(baseN,warmth,golden,.02*front-.029*blush,u,skinTiles,skinOffset);
+ // Regional conditioning: the kneecap and shin carry thicker keratin while the
+ // ankle bone and inner thigh stay oilier and glossier.
+ float kneePlate=bell(landmarkY,kneeY,.118)+.55*bell(landmarkY,kneeY+.03,.20);
+ float shinPlate=smoothstep(.34,.64,landmarkY)*(1.-smoothstep(1.26,1.50,landmarkY))*front;
+ float ankleBone=bell(landmarkY,.20,.082)*(.45+.55*front);
+ float dryness=.02*front-.029*blush+.052*kneePlate+.038*shinPlate-.028*ankleBone-.018*innerThigh;
+ SkinLayer skin=skinAtUV(baseN,warmth,golden,dryness,u,skinTiles,skinOffset);
  vec2 coord=vec2(.5+.5*side*sin(angle),clamp((landmarkY-1.10)/1.70,0.,1.));
  float detail=texture2D(photo,coord).r-.502;
  skin.color+=.25*detail*smoothstep(1.10,1.29,landmarkY)*(1.-smoothstep(2.68,2.80,landmarkY));
@@ -2631,3 +2669,68 @@ function makeFootShadow(){
  shadow.rotation.x=-Math.PI/2;shadow.position.set((x1+x0)/2,bottom-.006,(z1+z0)/2);shadow.renderOrder=-1;scene.add(shadow);return shadow;
 }
 let footShadow=makeFootShadow();
+// Screen-space subsurface scattering. A half-resolution back-face depth pass measures
+// how much tissue each pixel looks through, so the red translucency follows the actual
+// anatomy (thin at the ankle, thick at the thigh) instead of a hand-tuned falloff.
+const skinMeshes=[upperBody,yoke,...legs.map(l=>l.skin),...footParts.map(f=>f.skin)];
+const skinScattering=(()=>{
+ const skinLayer=1,scale=.4;
+ const makeTarget=(depth)=>new THREE.WebGLRenderTarget(4,4,{type:THREE.HalfFloatType,minFilter:THREE.LinearFilter,magFilter:THREE.LinearFilter,depthBuffer:depth});
+ const raw=makeTarget(true),blurred=makeTarget(false);
+ const clipPlanes={value:new THREE.Vector2(camera.near,camera.far)};
+ const depthFragment=`uniform vec2 clipPlanes;
+void main(){
+ float z=gl_FragCoord.z*2.-1.;
+ gl_FragColor=vec4((2.*clipPlanes.x*clipPlanes.y)/(clipPlanes.y+clipPlanes.x-z*(clipPlanes.y-clipPlanes.x)),0.,0.,1.);
+}`;
+ const pairs=skinMeshes.map((mesh)=>{
+  const source=mesh.material;
+  mesh.layers.enable(skinLayer);
+  return {mesh,source,depth:new THREE.ShaderMaterial({
+   uniforms:{...source.uniforms,clipPlanes},
+   vertexShader:source.vertexShader,
+   fragmentShader:depthFragment,
+   side:THREE.BackSide})};
+ });
+ const blurScene=new THREE.Scene();
+ const blurCamera=new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+ const blurMaterial=new THREE.ShaderMaterial({
+  uniforms:{source:{value:null},texel:{value:new THREE.Vector2(1,1)}},
+  vertexShader:'varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}',
+  fragmentShader:`varying vec2 vUv;uniform sampler2D source;uniform vec2 texel;
+void main(){
+ float sum=0.,weight=0.;
+ for(int i=0;i<12;i++){
+  float a=float(i)*2.39996,r=sqrt(float(i)+.5);
+  float w=1./(1.+r);
+  sum+=texture2D(source,vUv+vec2(cos(a),sin(a))*r*texel*1.7).r*w;weight+=w;
+ }
+ gl_FragColor=vec4(sum/weight,0.,0.,1.);
+}`,
+  depthTest:false,depthWrite:false});
+ const quad=new THREE.Mesh(new THREE.PlaneGeometry(2,2),blurMaterial);
+ quad.frustumCulled=false;blurScene.add(quad);
+ const uniforms={ssThickness:{value:blurred.texture},ssTexel:{value:new THREE.Vector2(1,1)},ssClip:clipPlanes};
+ for(const mesh of skinMeshes)Object.assign(mesh.material.uniforms,uniforms);
+ let width=0,height=0;
+ return function renderSkinScattering(){
+  const canvas=renderer.domElement;
+  const tw=Math.max(64,Math.round(canvas.width*scale)),th=Math.max(64,Math.round(canvas.height*scale));
+  if(tw!==width||th!==height){
+   width=tw;height=th;raw.setSize(width,height);blurred.setSize(width,height);
+   uniforms.ssTexel.value.set(1/Math.max(1,canvas.width),1/Math.max(1,canvas.height));
+  }
+  for(const pair of pairs)pair.mesh.material=pair.depth;
+  const background=scene.background;
+  scene.background=null;
+  camera.layers.set(skinLayer);
+  renderer.setRenderTarget(raw);renderer.clear();renderer.render(scene,camera);
+  camera.layers.set(0);
+  scene.background=background;
+  blurMaterial.uniforms.source.value=raw.texture;
+  blurMaterial.uniforms.texel.value.set(1/width,1/height);
+  renderer.setRenderTarget(blurred);renderer.render(blurScene,blurCamera);
+  renderer.setRenderTarget(null);
+  for(const pair of pairs)pair.mesh.material=pair.source;
+ };
+})();
